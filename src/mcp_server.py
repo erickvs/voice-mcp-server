@@ -359,7 +359,16 @@ async def wait_for_user(ctx: Context = None) -> dict:
 
 import signal
 
+_shutting_down = False
+
 def cleanup_on_exit(signum, frame):
+    # Guard against a second signal re-entering the handler while we are still
+    # firing the abort request below.
+    global _shutting_down
+    if _shutting_down:
+        return
+    _shutting_down = True
+
     logger.warning(f"Received termination signal {signum}. Firing abort request to daemon...")
     try:
         # Use a short timeout to prevent hanging the shutdown process
@@ -367,7 +376,21 @@ def cleanup_on_exit(signum, frame):
         logger.info("Abort request sent successfully during shutdown.")
     except Exception as e:
         logger.error(f"Failed to send abort request during shutdown: {e}")
-    sys.exit(0)
+
+    # Hard-exit via os._exit(), NOT sys.exit(). sys.exit() raises SystemExit,
+    # which unwinds out of mcp.run() and triggers Py_FinalizeEx (interpreter
+    # finalization). At that point a daemon thread inside the MCP SDK is still
+    # blocked writing JSON-RPC to stdout (the client has stopped draining the
+    # pipe during its own shutdown), holding the stdout BufferedWriter lock.
+    # Finalization then tries to close that buffer, cannot acquire the lock,
+    # and aborts the whole process with:
+    #   "Fatal Python error: _enter_buffered_busy: could not acquire lock for
+    #    <_io.BufferedWriter name='<stdout>'> at interpreter shutdown ..."
+    # os._exit() terminates immediately via _exit(2) without running any
+    # finalization, so the held lock is irrelevant. The abort flare above has
+    # already been delivered to the daemon. (This mirrors the os._exit(0) the
+    # audio daemon already uses for its own forced shutdowns.)
+    os._exit(0)
 
 signal.signal(signal.SIGINT, cleanup_on_exit)
 signal.signal(signal.SIGTERM, cleanup_on_exit)
